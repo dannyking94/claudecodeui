@@ -101,6 +101,74 @@ test('a pid that execs into codex after a not-codex reading is found once the re
   }
 });
 
+const HOST_SOCKET = 'unix:///run/user/1000/dk-codex-host/dk0-w-hosted/s.sock';
+const HOSTED_ARGV = [
+  '/x/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex', 'app-server',
+  '--listen', HOST_SOCKET, '-c', 'model_reasoning_effort=high', '-c', 'model_reasoning_summary=concise',
+];
+
+test('a fleet-hosted app-server is a busy live thread; CloudCLI\'s own app-servers stay ignored', async () => {
+  const proc = await makeProc([
+    { pid: 500, comm: 'codex', argv: HOSTED_ARGV, rollouts: [THREAD_A] },
+    // CloudCLI's own transport: a stdio app-server, no --listen.
+    { pid: 501, comm: 'codex', argv: ['/x/codex', 'app-server'], rollouts: [THREAD_B] },
+    // Another app-server listening elsewhere is not a fleet worker either.
+    { pid: 502, comm: 'codex', argv: ['/x/codex', 'app-server', '--listen', 'unix:///tmp/other/s.sock'], rollouts: ['019aa001-0000-7000-8000-0000000000cc'] },
+    { pid: 503, comm: 'codex', argv: ['/x/codex', 'app-server', '--listen', 'ws://127.0.0.1:4500/dk-codex-host/'], rollouts: ['019aa001-0000-7000-8000-0000000000dd'] },
+    // The host script itself is python, not codex.
+    { pid: 504, comm: 'python3', argv: ['python3', '-u', '/r/scripts/codex_host.py', 'run', '--spec', '/r/w.host-spec.json'] },
+  ]);
+  try {
+    const scanner = createCodexCliLivenessScanner({ procRoot: proc.root, platform: 'linux', now: () => 0 });
+    assert.deepEqual(await scanner.listLiveSessions(), [
+      { providerSessionId: THREAD_A, startedAt: 1_700_000_005_000, isBusy: true },
+    ]);
+  } finally {
+    await rm(proc.root, { recursive: true, force: true });
+  }
+});
+
+test('the --listen=ADDR spelling of a hosted app-server is recognised too', async () => {
+  const proc = await makeProc([
+    { pid: 510, comm: 'codex', argv: ['codex', 'app-server', `--listen=${HOST_SOCKET}`], rollouts: [THREAD_A] },
+  ]);
+  try {
+    const scanner = createCodexCliLivenessScanner({ procRoot: proc.root, platform: 'linux', now: () => 0 });
+    assert.deepEqual((await scanner.listLiveSessions()).map((s) => [s.providerSessionId, s.isBusy]), [[THREAD_A, true]]);
+  } finally {
+    await rm(proc.root, { recursive: true, force: true });
+  }
+});
+
+test('under --gpu the hosted app-server is bwrap\'s child: the child is the one live thread', async () => {
+  const proc = await makeProc([
+    { pid: 600, comm: 'bwrap', argv: ['/usr/bin/bwrap', '--die-with-parent', '--', ...HOSTED_ARGV] },
+    { pid: 601, comm: 'codex', argv: HOSTED_ARGV, rollouts: [THREAD_A] },
+  ]);
+  try {
+    const scanner = createCodexCliLivenessScanner({ procRoot: proc.root, platform: 'linux', now: () => 0 });
+    assert.deepEqual(await scanner.listLiveSessions(), [
+      { providerSessionId: THREAD_A, startedAt: 1_700_000_005_000, isBusy: true },
+    ]);
+  } finally {
+    await rm(proc.root, { recursive: true, force: true });
+  }
+});
+
+test('a hosted worker whose app-server exits is no longer live', async () => {
+  const proc = await makeProc([{ pid: 700, comm: 'codex', argv: HOSTED_ARGV, rollouts: [THREAD_A] }]);
+  try {
+    let now = 0;
+    const scanner = createCodexCliLivenessScanner({ procRoot: proc.root, platform: 'linux', now: () => now });
+    assert.deepEqual((await scanner.listLiveSessions()).map((s) => s.providerSessionId), [THREAD_A]);
+    await proc.remove(700);
+    now += 5_000;
+    assert.deepEqual(await scanner.listLiveSessions(), []);
+  } finally {
+    await rm(proc.root, { recursive: true, force: true });
+  }
+});
+
 test('nothing is reported off Linux', async () => {
   const scanner = createCodexCliLivenessScanner({ procRoot: '/nonexistent', platform: 'darwin' });
   assert.deepEqual(await scanner.listLiveSessions(), []);

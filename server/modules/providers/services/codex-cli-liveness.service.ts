@@ -10,6 +10,13 @@
  * thread id is read off `/proc/<pid>/fd`, and the process exiting is what
  * makes it disappear — there is no stale file to outlive a crash.
  *
+ * A fleet worker hosted on `codex app-server` (a secretary's `codex_host.py`,
+ * see dk-ai-0 `doctrine/codex-app-server-host.md`) counts too, though
+ * `app-server` is otherwise ignored — CloudCLI runs app-servers of its own.
+ * The hosted one is told apart by its argv alone: `app-server --listen
+ * unix://…/dk-codex-host/<tmux session>/s.sock`. Under `--gpu` it runs as
+ * bwrap's child, which is still a `codex` process with that argv.
+ *
  * Linux only (procfs); elsewhere nothing is reported and rows behave as before.
  *
  * Cost: the running-sessions endpoint is polled every 5 s per open tab. One
@@ -24,9 +31,9 @@ import fsp from 'node:fs/promises';
 /**
  * One live codex thread. Same shape as a live claude CLI session, so the
  * sessions service treats both alike: `providerSessionId` is the codex thread
- * id, `isBusy` is true for `codex exec` (it runs its task the whole time it is
- * alive, and returns when done) and false for the interactive TUI, which may
- * be sitting at its prompt.
+ * id, `isBusy` is true for `codex exec` and a fleet-hosted app-server (each
+ * runs its one task the whole time it is alive, and exits when done) and false
+ * for the interactive TUI, which may be sitting at its prompt.
  */
 type LiveCodexCliSession = {
   providerSessionId: string;
@@ -61,6 +68,12 @@ const NON_CONVERSATION_SUBCOMMANDS = new Set([
   'cloud', 'sandbox', 'proto', 'features', 'help',
 ]);
 
+/**
+ * The socket directory a fleet host listens under. CloudCLI's own app-server
+ * (`CODEX_APP_SERVER`) never uses it, so it alone is never mistaken for a worker.
+ */
+const FLEET_HOST_SOCKET_MARKER = '/dk-codex-host/';
+
 /** `/proc/<pid>/stat` → command name and starttime (clock ticks since boot), or null. */
 function parseStat(stat: string): { comm: string; startTicks: string } | null {
   const open = stat.indexOf('(');
@@ -74,15 +87,36 @@ function parseStat(stat: string): { comm: string; startTicks: string } | null {
 }
 
 /**
- * What a codex process is, from its argv: `exec` (busy for its whole life),
- * the interactive TUI (open, maybe idle), or something that holds no
- * conversation of its own (null). The prompt is a single argv element, so a
- * whole-token match on a subcommand name cannot come from prompt text.
+ * The `--listen` address of a codex argv (`--listen ADDR` or `--listen=ADDR`), or null.
  */
-function classifyCodexArgv(argv: string[]): 'exec' | 'tui' | null {
+function listenAddress(args: string[]): string | null {
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--listen') {
+      return args[i + 1] ?? null;
+    }
+    if (args[i].startsWith('--listen=')) {
+      return args[i].slice('--listen='.length);
+    }
+  }
+  return null;
+}
+
+/**
+ * What a codex process is, from its argv: `exec` (busy for its whole life),
+ * a fleet worker's hosted app-server (`hosted`, likewise busy until its task
+ * turn ends and the host stops it), the interactive TUI (open, maybe idle), or
+ * something that holds no conversation of its own (null). The prompt is a
+ * single argv element, so a whole-token match on a subcommand name cannot
+ * come from prompt text; a hosted app-server carries no prompt in its argv.
+ */
+function classifyCodexArgv(argv: string[]): 'exec' | 'hosted' | 'tui' | null {
   const args = argv.slice(1);
   if (args.includes('exec') || args.includes('e')) {
     return 'exec';
+  }
+  if (args.includes('app-server')) {
+    const address = listenAddress(args);
+    return address?.startsWith('unix://') && address.includes(FLEET_HOST_SOCKET_MARKER) ? 'hosted' : null;
   }
   if (args.some((arg) => NON_CONVERSATION_SUBCOMMANDS.has(arg))) {
     return null;
@@ -165,7 +199,7 @@ export function createCodexCliLivenessScanner(overrides: Partial<ProcScanDepende
     return [...threadIds].map((providerSessionId) => ({
       providerSessionId,
       startedAt: Number.isFinite(startedAt) && startedAt > 0 ? startedAt : deps.now(),
-      isBusy: kind === 'exec',
+      isBusy: kind !== 'tui',
     }));
   }
 
